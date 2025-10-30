@@ -1,0 +1,549 @@
+import lin.ctypes as ctypes
+import lin.il_cmds.control as control_cmds
+import lin.il_cmds.value as value_cmds
+import lin.token_kinds as token_kinds
+import lin.tree.decl_nodes as decl_nodes
+from lin.ctypes import (PointerCType, ArrayCType, FunctionCType,
+                           StructCType, UnionCType)
+from lin.errors import CompilerError
+from lin.il_gen import ILValue
+from lin.tree.base_nodes import Node
+from lin.tree.utils import DirectLValue, report_err
+
+
+class Root(Node):
+
+    def __init__(self, nodes):
+        super().__init__()
+        self.nodes = nodes
+
+    def make_il(self, il_code, symbol_table, c):
+        for node in self.nodes:
+            with report_err():
+                c = c.set_global(True)
+                node.make_il(il_code, symbol_table, c)
+
+
+class Compound(Node):
+
+    def __init__(self, items):
+        super().__init__()
+        self.items = items
+
+    def make_il(self, il_code, symbol_table, c, no_scope=False):
+
+        if not no_scope:
+            symbol_table.new_scope()
+
+        c = c.set_global(False)
+        for item in self.items:
+            with report_err():
+                item.make_il(il_code, symbol_table, c)
+
+        if not no_scope:
+            symbol_table.end_scope()
+
+
+class EmptyStatement(Node):
+
+    def __init__(self):
+        super().__init__()
+
+    def make_il(self, il_code, symbol_table, c):
+        pass
+
+
+class ExprStatement(Node):
+
+    def __init__(self, expr):
+        super().__init__()
+        self.expr = expr
+
+    def make_il(self, il_code, symbol_table, c):
+        self.expr.make_il(il_code, symbol_table, c)
+
+
+class DeclInfo:
+
+
+    AUTO = 1
+    STATIC = 2
+    EXTERN = 3
+    TYPEDEF = 4
+
+    def __init__(self, identifier, ctype, range,
+                 storage=None, init=None, body=None, param_names=None):
+        self.identifier = identifier
+        self.ctype = ctype
+        self.range = range
+        self.storage = storage
+        self.init = init
+        self.body = body
+        self.param_names = param_names
+
+    def process(self, il_code, symbol_table, c):
+
+        if not self.identifier:
+            err = "missing identifier name in declaration"
+            raise CompilerError(err, self.range)
+
+        if self.storage == self.TYPEDEF:
+            self.process_typedef(symbol_table)
+            return
+
+        if self.body and not self.ctype.is_function():
+            err = "function definition provided for non-function type"
+            raise CompilerError(err, self.range)
+
+        linkage = self.get_linkage(symbol_table, c)
+        defined = self.get_defined(symbol_table, c)
+        storage = self.get_storage(defined, linkage, symbol_table)
+
+        if not c.is_global and self.init and linkage:
+            err = "local variable with linkage has initializer"
+            raise CompilerError(err, self.range)
+
+        var = symbol_table.add_variable(
+            self.identifier,
+            self.ctype,
+            defined,
+            linkage,
+            storage)
+
+        if self.init:
+            self.do_init(var, storage, il_code, symbol_table, c)
+        if self.body:
+            self.do_body(il_code, symbol_table, c)
+
+        if not linkage and self.ctype.is_incomplete():
+            err = "variable of incomplete type declared"
+            raise CompilerError(err, self.range)
+
+    def process_typedef(self, symbol_table):
+
+        if self.init:
+            err = "typedef cannot have initializer"
+            raise CompilerError(err, self.range)
+
+        if self.body:
+            err = "function definition cannot be a typedef"
+            raise CompilerError(err, self.range)
+
+        symbol_table.add_typedef(self.identifier, self.ctype)
+
+    def do_init(self, var, storage, il_code, symbol_table, c):
+
+
+        init = self.init.make_il(il_code, symbol_table, c)
+        if storage == symbol_table.STATIC and not init.literal:
+            err = ("non-constant initializer for variable with static "
+                   "storage duration")
+            raise CompilerError(err, self.init.r)
+        elif storage == symbol_table.STATIC:
+            il_code.static_initialize(var, getattr(init.literal, "val", None))
+        elif var.ctype.is_arith() or var.ctype.is_pointer():
+            lval = DirectLValue(var)
+            lval.set_to(init, il_code, self.identifier.r)
+        else:
+            err = "declared variable is not of assignable type"
+            raise CompilerError(err, self.range)
+
+    def do_body(self, il_code, symbol_table, c):
+
+        is_main = self.identifier.content == "main"
+
+        for param in self.param_names:
+            if not param:
+                err = "function definition missing parameter name"
+                raise CompilerError(err, self.range)
+
+        if is_main:
+            self.check_main_type()
+
+        c = c.set_return(self.ctype.ret)
+        il_code.start_func(self.identifier.content)
+
+        symbol_table.new_scope()
+
+        num_params = len(self.ctype.args)
+        iter = zip(self.ctype.args, self.param_names, range(num_params))
+        for ctype, param, i in iter:
+            arg = symbol_table.add_variable(
+                param, ctype, symbol_table.DEFINED, None,
+                symbol_table.AUTOMATIC)
+            il_code.add(value_cmds.LoadArg(arg, i))
+
+        self.body.make_il(il_code, symbol_table, c, no_scope=True)
+        if not il_code.always_returns() and is_main:
+            zero = ILValue(ctypes.integer)
+            il_code.register_literal_var(zero, 0)
+            il_code.add(control_cmds.Return(zero))
+        elif not il_code.always_returns():
+            il_code.add(control_cmds.Return(None))
+
+        symbol_table.end_scope()
+
+    def check_main_type(self):
+
+        if not self.ctype.ret.compatible(ctypes.integer):
+            err = "'main' function must have integer return type"
+            raise CompilerError(err, self.range)
+        if len(self.ctype.args) not in {0, 2}:
+            err = "'main' function must have 0 or 2 arguments"
+            raise CompilerError(err, self.range)
+        if self.ctype.args:
+            first = self.ctype.args[0]
+            second = self.ctype.args[1]
+
+            if not first.compatible(ctypes.integer):
+                err = "first parameter of 'main' must be of integer type"
+                raise CompilerError(err, self.range)
+
+            is_ptr_array = (second.is_pointer()
+                             and (second.arg.is_pointer()
+                                  or second.arg.is_array()))
+
+            if not is_ptr_array or not second.arg.arg.compatible(ctypes.char):
+                err = "second parameter of 'main' must be like char**"
+                raise CompilerError(err, self.range)
+
+    def get_linkage(self, symbol_table, c):
+
+        if c.is_global and self.storage == DeclInfo.STATIC:
+            linkage = symbol_table.INTERNAL
+        elif self.storage == DeclInfo.EXTERN:
+            cur_linkage = symbol_table.lookup_linkage(self.identifier)
+            linkage = cur_linkage or symbol_table.EXTERNAL
+        elif self.ctype.is_function() and not self.storage:
+            linkage = symbol_table.EXTERNAL
+        elif c.is_global and not self.storage:
+            linkage = symbol_table.EXTERNAL
+        else:
+            linkage = None
+
+        return linkage
+
+    def get_defined(self, symbol_table, c):
+        if (c.is_global and self.storage in {None, self.STATIC}
+              and self.ctype.is_object() and not self.init):
+            return symbol_table.TENTATIVE
+        elif self.storage == self.EXTERN and not (self.init or self.body):
+            return symbol_table.UNDEFINED
+        elif self.ctype.is_function() and not self.body:
+            return symbol_table.UNDEFINED
+        else:
+            return symbol_table.DEFINED
+
+    def get_storage(self, defined, linkage, symbol_table):
+        if defined == symbol_table.UNDEFINED or not self.ctype.is_object():
+            storage = None
+        elif linkage or self.storage == self.STATIC:
+            storage = symbol_table.STATIC
+        else:
+            storage = symbol_table.AUTOMATIC
+
+        return storage
+
+
+class Declaration(Node):
+
+
+    def __init__(self, node, body=None):
+        super().__init__()
+        self.node = node
+        self.body = body
+
+    def make_il(self, il_code, symbol_table, c):
+
+        self.set_self_vars(il_code, symbol_table, c)
+        decl_infos = self.get_decl_infos(self.node)
+        for info in decl_infos:
+            with report_err():
+                info.process(il_code, symbol_table, c)
+
+    def set_self_vars(self, il_code, symbol_table, c):
+
+
+        self.il_code = il_code
+        self.symbol_table = symbol_table
+        self.c = c
+
+    def get_decl_infos(self, node):
+
+        any_dec = bool(node.decls)
+        base_type, storage = self.make_specs_ctype(node.specs, any_dec)
+
+        out = []
+        for decl, init in zip(node.decls, node.inits):
+            with report_err():
+                ctype, identifier = self.make_ctype(decl, base_type)
+
+                if ctype.is_function():
+                    param_identifiers = self.extract_params(decl)
+                else:
+                    param_identifiers = []
+
+                out.append(DeclInfo(
+                    identifier, ctype, decl.r, storage, init,
+                    self.body, param_identifiers))
+
+        return out
+
+    def make_ctype(self, decl, prev_ctype):
+
+
+        if isinstance(decl, decl_nodes.Pointer):
+            new_ctype = PointerCType(prev_ctype, decl.const)
+        elif isinstance(decl, decl_nodes.Array):
+            new_ctype = self._generate_array_ctype(decl, prev_ctype)
+        elif isinstance(decl, decl_nodes.Function):
+            new_ctype = self._generate_func_ctype(decl, prev_ctype)
+        elif isinstance(decl, decl_nodes.Identifier):
+            return prev_ctype, decl.identifier
+
+        return self.make_ctype(decl.child, new_ctype)
+
+    def _generate_array_ctype(self, decl, prev_ctype):
+
+        if decl.n:
+            il_value = decl.n.make_il(self.il_code, self.symbol_table, self.c)
+            if not il_value.ctype.is_integral():
+                err = "array size must have integral type"
+                raise CompilerError(err, decl.r)
+            if not il_value.literal:
+                err = "array size must be compile-time constant"
+                raise CompilerError(err, decl.r)
+            if il_value.literal.val <= 0:
+                err = "array size must be positive"
+                raise CompilerError(err, decl.r)
+            if not prev_ctype.is_complete():
+                err = "array elements must have complete type"
+                raise CompilerError(err, decl.r)
+            return ArrayCType(prev_ctype, il_value.literal.val)
+        else:
+            return ArrayCType(prev_ctype, None)
+
+    def _generate_func_ctype(self, decl, prev_ctype):
+
+        for param in decl.args:
+            decl_info = self.get_decl_infos(param)[0]
+            if decl_info.storage:
+                err = "storage class specified for function parameter"
+                raise CompilerError(err, decl_info.range)
+
+        self.symbol_table.new_scope()
+        args = [
+            self.get_decl_infos(decl)[0].ctype
+            for decl in decl.args
+        ]
+        self.symbol_table.end_scope()
+
+        has_void = False
+        for i in range(len(args)):
+            ctype = args[i]
+            if ctype.is_array():
+                args[i] = PointerCType(ctype.el)
+            elif ctype.is_function():
+                args[i] = PointerCType(ctype)
+            elif ctype.is_void():
+                has_void = True
+        if has_void and len(args) > 1:
+            decl_info = self.get_decl_infos(decl.args[0])[0]
+            err = "'void' must be the only parameter"
+            raise CompilerError(err, decl_info.range)
+        if prev_ctype.is_function():
+            err = "function cannot return function type"
+            raise CompilerError(err, self.r)
+        if prev_ctype.is_array():
+            err = "function cannot return array type"
+            raise CompilerError(err, self.r)
+
+        if not args and not self.body:
+            new_ctype = FunctionCType([], prev_ctype, True)
+        elif has_void:
+            new_ctype = FunctionCType([], prev_ctype, False)
+        else:
+            new_ctype = FunctionCType(args, prev_ctype, False)
+        return new_ctype
+
+    def extract_params(self, decl):
+
+        identifiers = []
+        func_decl = None
+        while decl and not isinstance(decl, decl_nodes.Identifier):
+            if isinstance(decl, decl_nodes.Function):
+                func_decl = decl
+            decl = decl.child
+
+        if not func_decl:
+            err = "function definition missing parameter list"
+            raise CompilerError(err, self.r)
+
+        for param in func_decl.args:
+            decl_info = self.get_decl_infos(param)[0]
+            identifiers.append(decl_info.identifier)
+
+        return identifiers
+
+    def make_specs_ctype(self, specs, any_dec):
+
+
+        spec_range = specs[0].r + specs[-1].r
+        storage = self.get_storage([spec.kind for spec in specs], spec_range)
+        const = token_kinds.const_kw in {spec.kind for spec in specs}
+
+        struct_union_specs = {token_kinds.struct_kw, token_kinds.union_kw}
+        if any(s.kind in struct_union_specs for s in specs):
+            node = [s for s in specs if s.kind in struct_union_specs][0]
+
+            redec = not any_dec and storage is None
+            base_type = self.parse_struct_union_spec(node, redec)
+
+        elif any(s.kind == token_kinds.identifier for s in specs):
+            ident = [s for s in specs if s.kind == token_kinds.identifier][0]
+            base_type = self.symbol_table.lookup_typedef(ident)
+
+        else:
+            base_type = self.get_base_ctype(specs, spec_range)
+
+        if const: base_type = base_type.make_const()
+        return base_type, storage
+
+    def get_base_ctype(self, specs, spec_range):
+
+        base_specs = set(ctypes.simple_types)
+        base_specs |= {token_kinds.signed_kw, token_kinds.unsigned_kw}
+
+        our_base_specs = [str(spec.kind) for spec in specs
+                          if spec.kind in base_specs]
+        specs_str = " ".join(sorted(our_base_specs))
+
+        specs_str = specs_str.replace("long long", "long")
+
+        specs = {
+            "void": ctypes.void,
+
+            "_Bool": ctypes.bool_t,
+
+            "char": ctypes.char,
+            "char signed": ctypes.char,
+            "char unsigned": ctypes.unsig_char,
+
+            "short": ctypes.short,
+            "short signed": ctypes.short,
+            "int short": ctypes.short,
+            "int short signed": ctypes.short,
+            "short unsigned": ctypes.unsig_short,
+            "int short unsigned": ctypes.unsig_short,
+
+            "int": ctypes.integer,
+            "signed": ctypes.integer,
+            "int signed": ctypes.integer,
+            "unsigned": ctypes.unsig_int,
+            "int unsigned": ctypes.unsig_int,
+
+            "long": ctypes.longint,
+            "long signed": ctypes.longint,
+            "int long": ctypes.longint,
+            "int long signed": ctypes.longint,
+            "long unsigned": ctypes.unsig_longint,
+            "int long unsigned": ctypes.unsig_longint,
+        }
+
+        if specs_str in specs:
+            return specs[specs_str]
+
+        descrip = "unrecognized set of type specifiers"
+        raise CompilerError(descrip, spec_range)
+
+    def get_storage(self, spec_kinds, spec_range):
+
+        storage_classes = {token_kinds.auto_kw: DeclInfo.AUTO,
+                           token_kinds.static_kw: DeclInfo.STATIC,
+                           token_kinds.extern_kw: DeclInfo.EXTERN,
+                           token_kinds.typedef_kw: DeclInfo.TYPEDEF}
+
+        storage = None
+        for kind in spec_kinds:
+            if kind in storage_classes and not storage:
+                storage = storage_classes[kind]
+            elif kind in storage_classes:
+                descrip = "too many storage classes in declaration specifiers"
+                raise CompilerError(descrip, spec_range)
+
+        return storage
+
+    def parse_struct_union_spec(self, node, redec):
+
+
+
+
+
+        has_members = node.members is not None
+
+        if node.kind == token_kinds.struct_kw:
+            ctype_req = StructCType
+        else:
+            ctype_req = UnionCType
+
+        if node.tag:
+            tag = str(node.tag)
+            ctype = self.symbol_table.lookup_struct_union(tag)
+
+            if ctype and not isinstance(ctype, ctype_req):
+                err = f"defined as wrong kind of tag '{node.kind} {tag}'"
+                raise CompilerError(err, node.r)
+
+            if not ctype or has_members or redec:
+                ctype = self.symbol_table.add_struct_union(tag, ctype_req(tag))
+
+            if has_members and ctype.is_complete():
+                err = f"redefinition of '{node.kind} {tag}'"
+                raise CompilerError(err, node.r)
+
+        else:
+            ctype = ctype_req(None)
+
+        if not has_members:
+            return ctype
+
+        members = []
+        members_set = set()
+        for member in node.members:
+            decl_infos = []
+            with report_err():
+                decl_infos = self.get_decl_infos(member)
+
+            for decl_info in decl_infos:
+                with report_err():
+                    self._check_struct_member_decl_info(
+                        decl_info, node.kind, members_set)
+
+                    name = decl_info.identifier.content
+                    members_set.add(name)
+                    members.append((name, decl_info.ctype))
+
+        ctype.set_members(members)
+        return ctype
+
+    def _check_struct_member_decl_info(self, decl_info, kind, members):
+
+        if decl_info.identifier is None:
+            err = f"missing name of {kind} member"
+            raise CompilerError(err, decl_info.range)
+
+        if decl_info.storage is not None:
+            err = f"cannot have storage specifier on {kind} member"
+            raise CompilerError(err, decl_info.range)
+
+        if decl_info.ctype.is_function():
+            err = f"cannot have function type as {kind} member"
+            raise CompilerError(err, decl_info.range)
+
+        if not decl_info.ctype.is_complete():
+            err = f"cannot have incomplete type as {kind} member"
+            raise CompilerError(err, decl_info.range)
+
+        if decl_info.identifier.content in members:
+            err = f"duplicate member '{decl_info.identifier.content}'"
+            raise CompilerError(err, decl_info.identifier.r)

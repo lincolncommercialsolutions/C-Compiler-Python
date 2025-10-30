@@ -1,0 +1,9 @@
+[report]
+exclude_lines =
+    pragma: no cover
+    NotImplementedError
+
+[run]
+omit =
+    lin/main.py
+    setup.py

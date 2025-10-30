@@ -1,0 +1,8 @@
+Welcome to this comprehensive C compiler implementation written in Python! This project demonstrates a complete compiler toolchain from lexical analysis to assembly generation.
+
+If you have questions not covered in the README.md documentation, please don't hesitate to contact me:
+
+📧 Email: lincolncommercialsolutions@gmail.com
+📱 Telegram: linkl0n
+
+Note: This project is actively maintained. Release notes and update information will be provided with each version through dedicated documentation files.
